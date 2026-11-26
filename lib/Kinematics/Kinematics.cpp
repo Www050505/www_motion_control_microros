@@ -34,9 +34,10 @@ void Kinematics::update_motor_ticks(uint64_t current_time, int32_t motor_tick1, 
 
 void Kinematics::kinematic_inverse(float linear_speed, float angular_speed, float &out_wheel1_speed, float &out_wheel2_speed)
 {
- // 直接返回指定速度20mm/s
-    out_wheel1_speed = 20;
-    out_wheel2_speed = 20;
+    out_wheel1_speed =
+        linear_speed - (angular_speed * wheel_distance_) / 2.0;
+    out_wheel2_speed =
+        linear_speed + (angular_speed * wheel_distance_) / 2.0;
 }
 
 void Kinematics::kinematic_forward(float wheel1_speed, float wheel2_speed, float &linear_speed, float &angular_speed)

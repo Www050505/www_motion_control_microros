@@ -1,12 +1,5 @@
 /**
- * @file Kinematics.h
- * @author fishros@foxmail.com
  * @brief 机器人模型设置,编码器轮速转换,ODOM推算,线速度角速度分解
- * @version V1.0.0
- * @date 2022-12-10
- *
- * @copyright Copyright www.fishros.com (c) 2022
- *
  */
 #ifndef __KINEMATICS_H__
 #define __KINEMATICS_H__
