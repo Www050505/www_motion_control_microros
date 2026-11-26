@@ -108,6 +108,22 @@ v [mm/s] = Δticks · per_pulse_distance · 1e6 / Δt [μs]
 
 Kd 取 0 是刻意选择：编码器测速本身存在量化噪声，微分会把噪声放大成电机抖动。Ki 用于消除带载时的稳态误差（轮子阻力不一致会导致两轮跑偏）。
 
+### 3.4 里程计推算（`Kinematics::update_bot_odom`）
+
+每次 `update_motor_ticks()` 内部都会调用一次里程计积分，按差速模型推算位姿：
+
+```
+v     = (v_left + v_right) / 2            [mm/s] → /1000 → [m/s]
+ω     = (v_right − v_left) / L            [rad/s]
+yaw  += ω · dt_s                          → 归一化到 (−π, π]
+x    += v · dt_s · cos(yaw)               [m]
+y    += v · dt_s · sin(yaw)               [m]
+```
+
+`dt_s` 直接由微秒换算（`dt / 1e6`），若写成 `(dt/1000)/1000` 会因整数除法丢掉不足 1ms 的部分，小 dt 时误差偏大。
+
+结果通过 `kinematics.odom()` 返回，`loop()` 每 1000ms 打印一次，便于验证：手动推行 1m，`x` 应增加约 1.0；原地转 90°，`yaw` 应约为 1.57。
+
 ---
 
 ## 4. 目录结构
@@ -207,7 +223,7 @@ ros2 topic pub /cmd_vel geometry_msgs/msg/Twist \
 - [ ] **跨核数据同步** —— PID 目标值 Core 0 写、Core 1 读。float 单字读写通常原子，严谨起见应加临界区或改用队列。
 - [ ] **`micros()` 回绕** —— `uint32_t` 约 71.6 分钟回绕一次，回绕瞬间会产生测速尖峰。应改用 `esp_timer_get_time()`（64 位）。
 - [ ] **控制周期抖动** —— `delay(10)` 是「至少 10ms」，实际周期约 11ms 且有抖动。应改用 `vTaskDelayUntil`。
-- [ ] **里程计发布** —— 目前只订阅不发布，上位机无法做导航闭环。计划基于累计 ticks + `kinematic_forward()` 发布 `/odom` 与 TF。
+- [ ] **`/odom` 话题发布** —— 里程计推算（`update_bot_odom`）已在端内完成，但尚未通过 `nav_msgs/Odometry` 发布到 ROS 2，上位机仍拿不到位姿。下一步在 Core 0 建 publisher 并广播 `odom→base_link` TF。
 - [ ] **断线重连** —— agent 掉线后不会自动重建会话，需实现 rmw 状态机（ERROR → 销毁 → 重建）。
 - [ ] **速度斜坡与死区补偿** —— 阶跃指令会让电机瞬间大电流；极小目标速度无法克服静摩擦。
 
