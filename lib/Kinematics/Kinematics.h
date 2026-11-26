@@ -1,5 +1,12 @@
 /**
+ * @file Kinematics.h
+ * @author fishros@foxmail.com
  * @brief 机器人模型设置,编码器轮速转换,ODOM推算,线速度角速度分解
+ * @version V1.0.0
+ * @date 2022-12-10
+ *
+ * @copyright Copyright www.fishros.com (c) 2022
+ *
  */
 #ifndef __KINEMATICS_H__
 #define __KINEMATICS_H__
@@ -19,10 +26,25 @@ typedef struct
                                // 设 dt（单位us,1s=1000ms=10^6us）时间内的脉冲数为dtick
                                // 速度speed = per_pulse_distance*dtick/(dt/1000/1000)=(per_pulse_distance*1000*1000)*dtic/dt
                                // 记 speed_factor = (per_pulse_distance*1000*1000)
-    int16_t motor_speed;       // 无需配置，当前电机速度mm/s，计算时使用
+    float motor_speed;         // 无需配置，当前电机速度mm/s，计算时使用（用 float，避免截断成整数导致测速台阶）
     int64_t last_encoder_tick; // 无需配置，上次电机的编码器读数
     uint64_t last_update_time; // 无需配置，上次更新数据的时间，单位us
 } motor_param_t;
+
+
+/**
+ * @brief 里程计相关信息，根据轮子速度信息和运动模型推算而来
+ *
+ */
+typedef struct
+{
+    float x = 0.0f;                 // 坐标x，单位m
+    float y = 0.0f;                 // 坐标y，单位m
+    float yaw = 0.0f;               // 航向角，单位rad，范围(-PI, PI]
+    float linear_speed = 0.0f;      // 线速度，单位m/s
+    float angular_speed = 0.0f;     // 角速度，单位rad/s
+} odom_t;
+
 
 
 class Kinematics
@@ -30,9 +52,12 @@ class Kinematics
 private:
     motor_param_t motor_param_[2];
     float wheel_distance_; // 轮子间距
+    odom_t odom_;          // 里程计数据
 public:
     Kinematics(/* args */) = default;
     ~Kinematics() = default;
+
+    static void TransAngleInPI(float angle,float& out_angle);
 
     /**
      * @brief 设置电机相关参数
@@ -87,6 +112,21 @@ public:
      * @return float 
      */
     float motor_speed(uint8_t id);
+
+    /**
+     * @brief 更新机器人里程计信息
+     * 
+     * @param dt 间隔时间dt
+     */
+    void update_bot_odom(uint32_t dt);
+    
+    /**
+     * @brief 获取里程计函数
+     * 
+     * @return odom_t& 
+     */
+    odom_t &odom();
+
 };
 
 #endif // __KINEMATICS_H__

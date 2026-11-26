@@ -95,16 +95,29 @@ void setup()
   // 在核心0上创建一个名为"microros_task"的任务，栈大小为10240
   xTaskCreatePinnedToCore(microros_task, "microros_task", 10240, NULL, 1, NULL, 0);
 }
-
 void loop()
 {
   static float out_motor_speed[2];
-  static uint64_t last_update_info_time = millis();
   kinematics.update_motor_ticks(micros(), encoders[0].getTicks(), encoders[1].getTicks());
   out_motor_speed[0] = pid_controller[0].update(kinematics.motor_speed(0));
   out_motor_speed[1] = pid_controller[1].update(kinematics.motor_speed(1));
   motor.updateMotorSpeed(0, out_motor_speed[0]);
   motor.updateMotorSpeed(1, out_motor_speed[1]);
+
+  // 周期性打印调试信息（每 1000ms 一次，避免串口刷屏拖慢控制循环）
+  static unsigned long previousMillis = 0;  // 上一次打印的时间戳
+  const unsigned long interval = 1000;      // 打印间隔，单位 ms
+
+  unsigned long currentMillis = millis(); // 获取当前时间
+  if (currentMillis - previousMillis >= interval)
+  {                                 // 判断是否到达间隔时间
+    previousMillis = currentMillis; // 记录上一次打印的时间
+    float linear_speed, angle_speed;
+    kinematics.kinematic_forward(kinematics.motor_speed(0), kinematics.motor_speed(1), linear_speed, angle_speed);
+    Serial.printf("[%lu] linear:%f angle:%f\n", currentMillis, linear_speed, angle_speed);
+    Serial.printf("[%lu] x:%f y:%f yaw:%f\n", currentMillis, kinematics.odom().x, kinematics.odom().y, kinematics.odom().yaw);
+  }
+
   // 延迟10毫秒
   delay(10);
 }
