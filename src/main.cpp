@@ -1,123 +1,164 @@
 #include <Arduino.h>
-#include <micro_ros_platformio.h>    // 包含用于 ESP32 的 micro-ROS PlatformIO 库
-#include <WiFi.h>                    // 包含 ESP32 的 WiFi 库
-#include <rcl/rcl.h>                 // 包含 ROS 客户端库 (RCL)
-#include <rclc/rclc.h>               // 包含用于 C 的 ROS 客户端库 (RCLC)
-#include <rclc/executor.h>           // 包含 RCLC 执行程序库，用于执行订阅和发布
-#include <geometry_msgs/msg/twist.h> // 包含 ROS2 geometry_msgs/Twist 消息类型
-#include <Esp32PcntEncoder.h>        // 包含用于计数电机编码器脉冲的 ESP32 PCNT 编码器库
-#include <Esp32McpwmMotor.h>         // 包含使用 ESP32 的 MCPWM 硬件模块控制 DC 电机的 ESP32 MCPWM 电机库
-#include <PidController.h>           // 包含 PID 控制器库，用于实现 PID 控制
-#include <Kinematics.h>              // 运动学相关实现
+#include <Esp32McpwmMotor.h>
+#include <Esp32PcntEncoder.h>
+#include <Kinematics.h>
+#include <PidController.h>
+#include <WiFi.h>
+#include <micro_ros_platformio.h>
+#include <rcl/rcl.h>
+#include <rclc/rclc.h>
+#include <rclc/executor.h>
+#include <geometry_msgs/msg/twist.h>
+#include <nav_msgs/msg/odometry.h>
+#include <micro_ros_utilities/string_utilities.h>
 
-Esp32PcntEncoder encoders[2];      // 创建一个长度为 2 的 ESP32 PCNT 编码器数组
-rclc_executor_t executor;          // 创建一个 RCLC 执行程序对象，用于处理订阅和发布
-rclc_support_t support;            // 创建一个 RCLC 支持对象，用于管理 ROS2 上下文和节点
-rcl_allocator_t allocator;         // 创建一个 RCL 分配器对象，用于分配内存
-rcl_node_t node;                   // 创建一个 RCL 节点对象，用于此基于 ESP32 的机器人小车
-rcl_subscription_t subscriber;     // 创建一个 RCL 订阅对象，用于订阅 ROS2 消息
-geometry_msgs__msg__Twist sub_msg; // 创建一个 ROS2 geometry_msgs/Twist 消息对象
-Esp32McpwmMotor motor;             // 创建一个 ESP32 MCPWM 电机对象，用于控制 DC 电机
 
-float out_motor_speed[2];        // 创建一个长度为 2 的浮点数数组，用于保存输出电机速度
-PidController pid_controller[2]; // 创建PidController的两个对象
-Kinematics kinematics;           // 运动学相关对象
+Esp32McpwmMotor motor;
+Esp32PcntEncoder encoders[2];
+PidController pid_controller[2];
+Kinematics kinematics;
 
-void twist_callback(const void *msg_in)
-{
-  const geometry_msgs__msg__Twist *twist_msg = (const geometry_msgs__msg__Twist *)msg_in;
-  static float target_motor_speed1, target_motor_speed2;
-  float linear_x = twist_msg->linear.x;   // 获取 Twist 消息的线性 x 分量
-  float angular_z = twist_msg->angular.z; // 获取 Twist 消息的角度 z 分量
-  kinematics.kinematic_inverse(linear_x * 1000, angular_z, target_motor_speed1, target_motor_speed2);
-  pid_controller[0].update_target(target_motor_speed1);
-  pid_controller[1].update_target(target_motor_speed2);
+float target_linear_speed  = 0.0;      // 目标线速度单位：mm/s
+float target_angular_speed = 0.0f;      // 目标角速度单位：rad/s
+float out_left_speed;
+float out_right_speed;
+
+//声明相关结构体对象
+rcl_allocator_t allocator;//内存分配器，用与动态内存分配管理
+rclc_support_t support; //用于储存时钟，内存分配器和上下文，提供支持
+rclc_executor_t executor; //执行器，用于管理和调度ROS2节点的回调函数
+rcl_node_t node; //ROS2节点
+rcl_subscription_t subscriber; //订阅器，用于接收ROS2主题消息
+geometry_msgs__msg__Twist sub_msg;//存储订阅到的速度消息
+rcl_publisher_t odom_publisher;       // 发布者
+nav_msgs__msg__Odometry odom_msg;     // 里程计消息
+rcl_timer_t timer;                    // 定时器，可以定时调用某个函数
+
+// 在定时器回调函数中完成话题发布
+void callback_publisher(rcl_timer_t *timer, int64_t last_call_time) {
+    odom_t odom = kinematics.get_odom();        // 获取里程计
+    int64_t stamp = rmw_uros_epoch_millis();    // 获取当前时间
+
+    odom_msg.header.stamp.sec = static_cast<int32_t>(stamp / 1000);   // 秒部分
+    // 纳秒部分
+    odom_msg.header.stamp.nanosec = static_cast<uint32_t>((stamp % 1000) * 1e6);
+
+    odom_msg.pose.pose.position.x = odom.x;
+    odom_msg.pose.pose.position.y = odom.y;
+    odom_msg.pose.pose.orientation.w = cos(odom.angle * 0.5);
+    odom_msg.pose.pose.orientation.x = 0;
+    odom_msg.pose.pose.orientation.y = 0;
+    odom_msg.pose.pose.orientation.z = sin(odom.angle * 0.5);
+    odom_msg.twist.twist.angular.z = odom.angle_speed;
+    odom_msg.twist.twist.linear.x = odom.linear_speed;
+
+    // 发布里程计
+    if(rcl_publish(&odom_publisher, &odom_msg, NULL) != RCL_RET_OK) {
+        Serial.printf("error: odom publisher failed!\n");
+    }
 }
 
-// 这个函数是一个后台任务，负责设置和处理与 micro-ROS 代理的通信。
-void microros_task(void *param)
+void twist_callback(const void * msg_in)
 {
-  // 设置 micro-ROS 代理的 IP 地址。
-  IPAddress agent_ip;
-  agent_ip.fromString("192.168.2.178");
-
-  // 使用 WiFi 网络和代理 IP 设置 micro-ROS 传输层。
-  set_microros_wifi_transports("118-2.4G", "12345678", agent_ip, 8888);
-
-  // 等待 2 秒，以便网络连接得到建立。
-  delay(2000);
-
-  // 设置 micro-ROS 支持结构、节点和订阅。
-  allocator = rcl_get_default_allocator();
-  rclc_support_init(&support, 0, NULL, &allocator);
-  rclc_node_init_default(&node, "esp32_car", "", &support);
-  rclc_subscription_init_default(
-      &subscriber,
-      &node,
-      ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
-      "/cmd_vel");
-
-  // 设置 micro-ROS 执行器，并将订阅添加到其中。
-  rclc_executor_init(&executor, &support.context, 1, &allocator);
-  rclc_executor_add_subscription(&executor, &subscriber, &sub_msg, &twist_callback, ON_NEW_DATA);
-
-  // 循环运行 micro-ROS 执行器以处理传入的消息。
-  while (true)
-  {
-    delay(100);
-    rclc_executor_spin_some(&executor, RCL_MS_TO_NS(100));
-  }
+    //将收到的消息转换为geometry_msgs__msg__Twist类型
+    const geometry_msgs__msg__Twist * msg = (const geometry_msgs__msg__Twist *)msg_in;
+    //将线速度和角速度转换为左右轮的速度，逆运动学计算
+    kinematics.kinematic_inverse(msg->linear.x * 1000, msg->angular.z,
+                                 out_left_speed, out_right_speed);
+    pid_controller[0].update_target(out_left_speed);
+    pid_controller[1].update_target(out_right_speed);
 }
 
-
-void setup()
+//单独创建一个任务运行——microROS，相当于一个线程
+void micro_ros_task(void *arg)
 {
-  // 初始化串口通信，波特率为115200
-  Serial.begin(115200);
-  // 将两个电机分别连接到引脚22、23和12、13上
-  motor.attachMotor(0, 22, 23);
-  motor.attachMotor(1, 12, 13);
-  // 在引脚32、33和26、25上初始化两个编码器
-  encoders[0].init(0, 32, 33);
-  encoders[1].init(1, 26, 25);
-  // 初始化PID控制器的kp、ki和kd
-  pid_controller[0].update_pid(0.625, 0.125, 0.0);
-  pid_controller[1].update_pid(0.625, 0.125, 0.0);
-  // 初始化PID控制器的最大输入输出，MPCNT大小范围在正负100之间
-  pid_controller[0].out_limit(-100, 100);
-  pid_controller[1].out_limit(-100, 100);
+    //设置延时协议等待设置完成
+    IPAddress agent_ip;
+    agent_ip.fromString("192.168.2.178");
+    //初始化micro-ROS
+    set_microros_wifi_transports("118-2.4G", "12345678", agent_ip,8888);
+    delay(2000);
+    //初始化内存分配器
+    allocator = rcl_get_default_allocator();
+    //初始化支持结构体
+    rclc_support_init(&support, 0, NULL, &allocator);
+    //创建节点
+    rclc_node_init_default(&node, "www_motion_control_microros", "", &support);
+    //创建执行器
+    unsigned int num_handles = 2; //设置执行器的句柄数量
+    rclc_executor_init(&executor, &support.context, num_handles, &allocator);
+    //初始化订阅者并添加到执行器中
+    rclc_subscription_init_best_effort(
+        &subscriber,
+        &node,
+        ROSIDL_GET_MSG_TYPE_SUPPORT(geometry_msgs, msg, Twist),
+        "cmd_vel");
+    rclc_executor_add_subscription(
+        &executor,
+        &subscriber,
+        &sub_msg,
+        &twist_callback,
+        ON_NEW_DATA 
+    );
 
-  // 设置运动学参数
-  kinematics.set_motor_param(0, 45, 44, 65);
-  kinematics.set_motor_param(1, 45, 44, 65);
-  kinematics.set_kinematic_param(150);
+     //  初始化发布者和定时器
+    odom_msg.header.frame_id =
+        micro_ros_string_utilities_set(odom_msg.header.frame_id, "odom");
+    odom_msg.child_frame_id =
+        micro_ros_string_utilities_set(odom_msg.child_frame_id, "base_footprint");
 
-  // 在核心0上创建一个名为"microros_task"的任务，栈大小为10240
-  xTaskCreatePinnedToCore(microros_task, "microros_task", 10240, NULL, 1, NULL, 0);
+    rclc_publisher_init_best_effort(
+        &odom_publisher, &node,
+        ROSIDL_GET_MSG_TYPE_SUPPORT(nav_msgs, msg, Odometry), "/odom");
+
+    // 时间同步
+    while (!rmw_uros_epoch_synchronized()) {  // 如果没有同步
+        rmw_uros_sync_session(1000);          // 尝试进行时间同步
+        delay(10);
+    }
+
+    // 创建定时器，间隔 50 ms 发布调用一次 callback_publisher 发布里程计话题
+    rclc_timer_init_default(&timer, &support, RCL_MS_TO_NS(50),
+        callback_publisher);
+    rclc_executor_add_timer(&executor, &timer);
+
+    //循环执行器
+    rclc_executor_spin(&executor);
 }
-void loop()
-{
-  static float out_motor_speed[2];
-  kinematics.update_motor_ticks(micros(), encoders[0].getTicks(), encoders[1].getTicks());
-  out_motor_speed[0] = pid_controller[0].update(kinematics.motor_speed(0));
-  out_motor_speed[1] = pid_controller[1].update(kinematics.motor_speed(1));
-  motor.updateMotorSpeed(0, out_motor_speed[0]);
-  motor.updateMotorSpeed(1, out_motor_speed[1]);
 
-  // 周期性打印调试信息（每 1000ms 一次，避免串口刷屏拖慢控制循环）
-  static unsigned long previousMillis = 0;  // 上一次打印的时间戳
-  const unsigned long interval = 1000;      // 打印间隔，单位 ms
-
-  unsigned long currentMillis = millis(); // 获取当前时间
-  if (currentMillis - previousMillis >= interval)
-  {                                 // 判断是否到达间隔时间
-    previousMillis = currentMillis; // 记录上一次打印的时间
-    float linear_speed, angle_speed;
-    kinematics.kinematic_forward(kinematics.motor_speed(0), kinematics.motor_speed(1), linear_speed, angle_speed);
-    Serial.printf("[%lu] linear:%f angle:%f\n", currentMillis, linear_speed, angle_speed);
-    Serial.printf("[%lu] x:%f y:%f yaw:%f\n", currentMillis, kinematics.odom().x, kinematics.odom().y, kinematics.odom().yaw);
-  }
-
-  // 延迟10毫秒
-  delay(10);
+void setup() {
+    Serial.begin(115200);
+    // 初始化编码器
+    encoders[0].init(0, 32, 33);
+    encoders[1].init(1, 26, 25);
+    // 初始化电动机
+    motor.attachMotor(0, 22, 23);
+    motor.attachMotor(1, 12, 13);
+    // 初始化 PID 控制器参数
+    pid_controller[0].update_pid(0.625, 0.125, 0.0);
+    pid_controller[1].update_pid(0.625, 0.125, 0.0);
+    pid_controller[0].out_limit(-100, 100);
+    pid_controller[1].out_limit(-100, 100);
+    // 初始化轮子间距和电动机参数
+    kinematics.set_wheel_distance(175);
+    kinematics.set_motor_param(0, 0.1051566);
+    kinematics.set_motor_param(1, 0.1051566);
+    // 运动学逆解并设置速度
+    kinematics.kinematic_inverse(target_linear_speed, target_angular_speed,
+                                 out_left_speed, out_right_speed);
+    pid_controller[0].update_target(out_left_speed);
+    pid_controller[1].update_target(out_right_speed);
 }
+
+void loop() {
+    delay(10);                                   // 等待 10ms
+    kinematics.update_motor_speed(millis(), encoders[0].getTicks(),
+                                  encoders[1].getTicks());
+    motor.updateMotorSpeed(
+        0, pid_controller[0].update(kinematics.get_motor_speed(0)));
+    motor.updateMotorSpeed(
+        1, pid_controller[1].update(kinematics.get_motor_speed(1)));
+      Serial.printf("x=%f,y=%f,angle=%f\n", kinematics.get_odom().x,kinematics.get_odom().y, kinematics.get_odom().angle);
+      //创建任务运行micro-ROS
+        xTaskCreate(micro_ros_task, "micro_ros_task", 100240, NULL, 1, NULL);
+    }
